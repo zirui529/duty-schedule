@@ -33,7 +33,7 @@ DEFAULT_ADMIN_PWD = "123456"
 DATA_FILE = "member_data.json"
 ADMIN_FILE = "admin_info.json"
 COURSE_TEXT_MODEL = "qwen3.7-plus"
-COURSE_VL_MODEL = "qwen3.8-flash"
+COURSE_VL_MODEL = "qwen3.7-plus"
 # Qwen3.7 / Qwen3.8 默认开启思考模式，会先输出 reasoning_content，
 # 让"只输出纯净 JSON 数组"的要求失效，同时拖慢批量识别、抬高费用。
 # 关思考的操作点：只需改下面这一行（False=关，True=开，不建议开）。
@@ -779,11 +779,17 @@ def _call_course_ai(prompt_text:str):
             last_err = e
     raise last_err
 
-def _call_course_ai_vl(images_b64):
+def _call_course_ai_vl(images_b64, verify_data=None):
     if not images_b64:
         raise ValueError("课表PDF渲染图片失败")
     content = [{"image": f"data:image/png;base64,{img}"} for img in images_b64]
-    content.append({"text": EXTRACT_USER_PROMPT_VL + "\n系统要求：星期只能周一~周日；节次1‑13整数；输出字段week/sections/courses；只输出纯净JSON数组。"})
+    vl_prompt = EXTRACT_USER_PROMPT_VL + "\n系统要求：星期只能周一~周日；节次1‑13整数；输出字段week/sections/courses；只输出纯净JSON数组。"
+    if verify_data:
+        vl_prompt += ("\n下面是文本规则给出的待核对候选，不是正确答案，必须逐项对照图片核实："
+                      + json.dumps(verify_data, ensure_ascii=False)
+                      + "\n候选中有但图中没有的，必须删除；图中真实有课但候选漏掉的，必须补充。"
+                        "尤其要检查周五晚上、周日下午、周日晚上等容易跨页或靠近表格边缘的格子。")
+    content.append({"text": vl_prompt})
     last_err = None
     for _ in range(MAX_RETRY + 1):
         try:
@@ -1141,13 +1147,21 @@ def _can_render_debug():
 
 def fast_ai_extract(pdf_bytes:bytes, personal_need:str="", debug_sink:dict=None, allow_ai:bool=True):
     """课表识别主链路：规则解析做确定性底稿，AI 负责补漏，两者取并集；周数只从规整表格确定性解析。
-    路线①表格/清单式走规则+qwen3.7-plus 文本；②网格/图片型走 qwen3.8-flash 读图；③全部失败时文本兜底。
+    路线①表格/清单式走规则+qwen3.7-plus 文本；②网格/图片型走 qwen3.7-plus 读图；③全部失败时文本兜底。
     allow_ai=False 为批量提速：规则已 100% 覆盖时跳过课表 AI 调用，覆盖不全仍会自动启用。
     """
     t0 = time.time()
     rotated_pdf = _pdf_has_rotation(pdf_bytes)
+    rotated_rule_candidates = []
     if rotated_pdf:
+        # 旋转 PDF 的规则结果会错列，不能作为最终答案；只把疑似时段交给视觉模型逐项核对。
         table_text, method = "", "rotated"
+        try:
+            _candidate_text, _candidate_method = get_pdf_table_text(pdf_bytes)
+            if _candidate_method in ("table", "list"):
+                rotated_rule_candidates, _, _, _ = parse_table_courses(_candidate_text, _candidate_method)
+        except Exception:
+            rotated_rule_candidates = []
     else:
         table_text, method = get_pdf_table_text(pdf_bytes)
     ai_course_data = []
@@ -1208,7 +1222,9 @@ def fast_ai_extract(pdf_bytes:bytes, personal_need:str="", debug_sink:dict=None,
     if not ai_course_data:
         try:
             imgs = pdf_to_images_b64(pdf_bytes)
-            ai_course_data = _clean_course_data(_call_course_ai_vl(imgs))
+            ai_course_data = _clean_course_data(
+                _call_course_ai_vl(imgs, rotated_rule_candidates if rotated_pdf else None)
+            )
             route = (f"视觉路线（旋转PDF，规则易错位）：{COURSE_VL_MODEL} 直接读图"
                      if rotated_pdf else f"视觉路线：{COURSE_VL_MODEL} 直接读图")
         except Exception as e_vl:
@@ -1912,7 +1928,7 @@ if menu == "管理员后台":
                 st.warning("⚠️ 当前账号仍在使用默认密码，建议立即到「管理员管理」修改，避免他人直接登录后台。")
         except Exception:
             pass
-        st.caption("智能体链路：PDF课表→四级结构化提取（清单式/框线表格/坐标网格/纯文本）→ qwen3.7-plus 与确定性规则解析双通道互补（AI补漏+闸门防幻觉）；图片型自动切 qwen3.8-flash 读图；个性化需求由 doubao2.1‑seed‑pro 解析并逐条回溯原话证据")
+        st.caption("智能体链路：PDF课表→四级结构化提取（清单式/框线表格/坐标网格/纯文本）→ qwen3.7-plus 与确定性规则解析双通道互补（AI补漏+闸门防幻觉）；图片型自动切 qwen3.7-plus 读图；个性化需求由 doubao2.1‑seed‑pro 解析并逐条回溯原话证据")
         if is_super_admin(st.session_state.current_admin):
             tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["批量上传课表","人员库管理","自动排班","导出PDF","分享链接","管理员管理"])
         else:
@@ -2429,7 +2445,7 @@ if menu == "管理员后台":
             st.rerun()
 elif menu == "成员自助上传":
     st.title("成员自助提交信息 & 上传课表")
-    st.caption("识别逻辑与管理员后台上传完全一致：qwen3.7-plus 与确定性规则解析双通道互补（AI补漏+闸门防幻觉），图片型课表自动切 qwen3.8-flash 读图；doubao2.1‑seed‑pro 解析个性化需求并逐条回溯原话证据。提交前请核对识别结果。")
+    st.caption("识别逻辑与管理员后台上传完全一致：qwen3.7-plus 与确定性规则解析双通道互补（AI补漏+闸门防幻觉），图片型课表自动切 qwen3.7-plus 读图；doubao2.1‑seed‑pro 解析个性化需求并逐条回溯原话证据。提交前请核对识别结果。")
     with st.form("member_form"):
         name = st.text_input("姓名")
         phone = st.text_input("联系电话")
