@@ -642,6 +642,16 @@ def pdf_to_images_b64(pdf_bytes, max_pages=3, zoom=2.5):
     doc.close()
     return imgs
 
+def _pdf_has_rotation(pdf_bytes):
+    """检测页面是否旋转。旋转课表的文字层常与表格线错位，规则提取不可靠，应直接走视觉。"""
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        rotated = any((page.rotation % 180) != 0 for page in doc)
+        doc.close()
+        return rotated
+    except Exception:
+        return False
+
 def extract_name_from_text(text):
     m = re.search(r"([\u4e00-\u9fa5]{2,4})课表", text)
     return m.group(1).strip() if m else ""
@@ -1135,7 +1145,11 @@ def fast_ai_extract(pdf_bytes:bytes, personal_need:str="", debug_sink:dict=None,
     allow_ai=False 为批量提速：规则已 100% 覆盖时跳过课表 AI 调用，覆盖不全仍会自动启用。
     """
     t0 = time.time()
-    table_text, method = get_pdf_table_text(pdf_bytes)
+    rotated_pdf = _pdf_has_rotation(pdf_bytes)
+    if rotated_pdf:
+        table_text, method = "", "rotated"
+    else:
+        table_text, method = get_pdf_table_text(pdf_bytes)
     ai_course_data = []
     route = ""
     ai_used = True
@@ -1195,7 +1209,8 @@ def fast_ai_extract(pdf_bytes:bytes, personal_need:str="", debug_sink:dict=None,
         try:
             imgs = pdf_to_images_b64(pdf_bytes)
             ai_course_data = _clean_course_data(_call_course_ai_vl(imgs))
-            route = f"视觉路线：{COURSE_VL_MODEL} 直接读图"
+            route = (f"视觉路线（旋转PDF，规则易错位）：{COURSE_VL_MODEL} 直接读图"
+                     if rotated_pdf else f"视觉路线：{COURSE_VL_MODEL} 直接读图")
         except Exception as e_vl:
             if method in ("grid", "raw", "list") and len(table_text.strip()) >= 10:
                 try:
@@ -1220,6 +1235,7 @@ def fast_ai_extract(pdf_bytes:bytes, personal_need:str="", debug_sink:dict=None,
     dbg.update({
         "route": route,
         "method": method,
+        "rotated_pdf": rotated_pdf,
         "failed": False,
         "ai_used": ai_used,
         "elapsed_ms": int((time.time() - t0) * 1000),
