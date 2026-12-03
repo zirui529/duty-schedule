@@ -24,7 +24,6 @@ from reportlab.pdfgen import canvas
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 import dashscope
-from dashscope import Generation
 from dashscope import MultiModalConversation
 import numpy as np
 import pdfplumber
@@ -33,8 +32,14 @@ DEFAULT_ADMIN_USER = "admin"
 DEFAULT_ADMIN_PWD = "123456"
 DATA_FILE = "member_data.json"
 ADMIN_FILE = "admin_info.json"
-COURSE_TEXT_MODEL = "qwen-plus"
-COURSE_VL_MODEL = "qwen-vl-max-latest"
+COURSE_TEXT_MODEL = "qwen3.7-plus"
+COURSE_VL_MODEL = "qwen3.8-flash"
+# Qwen3.7 / Qwen3.8 默认开启思考模式，会先输出 reasoning_content，
+# 让"只输出纯净 JSON 数组"的要求失效，同时拖慢批量识别、抬高费用。
+# 关思考的操作点：只需改下面这一行（False=关，True=开，不建议开）。
+ENABLE_THINKING = False
+THINKING_KWARGS = ({"enable_thinking": ENABLE_THINKING, "thinking_budget": 0}
+                   if not ENABLE_THINKING else {})
 try:
     ARK_API_KEY = st.secrets["ark"]["api_key"]
     ARK_ENDPOINT = st.secrets["ark"]["endpoint"]
@@ -735,24 +740,31 @@ def _clean_course_data(raw):
             cleaned.append({"week": w, "sections": clean_sec, "courses": courses})
     return cleaned
 
+def _resp_text(resp):
+    """兼容新千问多模态接口：content 可能是字符串，也可能是 [{"text": ...}] 列表。"""
+    content = resp.output.choices[0].message.content
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    return str(content or "")
+
 def _call_course_ai(prompt_text:str):
     last_err = None
+    # qwen3.7-plus / qwen3.8-flash 统一走多模态接口；system 提示并入 user，兼容性最稳。
+    content = [{"text": EXTRACT_SYS_PROMPT + "\n\n课表材料如下：\n" + prompt_text}]
     for _ in range(MAX_RETRY + 1):
         try:
-            resp = Generation.call(
+            resp = MultiModalConversation.call(
                 model=COURSE_TEXT_MODEL,
-                messages=[
-                    {"role":"system","content":EXTRACT_SYS_PROMPT},
-                    {"role":"user","content":prompt_text}
-                ],
+                messages=[{"role":"user","content":content}],
                 temperature=0.0,
                 max_tokens=2000,
-                result_format="message"
+                **THINKING_KWARGS
             )
             if resp.status_code != 200:
                 raise ValueError(f"千问API异常 code:{resp.status_code} {resp.message}")
-            out = resp.output.choices[0].message.content
-            return _parse_json_array(out)
+            return _parse_json_array(_resp_text(resp))
         except Exception as e:
             last_err = e
     raise last_err
@@ -769,13 +781,12 @@ def _call_course_ai_vl(images_b64):
                 model=COURSE_VL_MODEL,
                 messages=[{"role":"user","content":content}],
                 temperature=0.0,
-                max_tokens=2000
+                max_tokens=2000,
+                **THINKING_KWARGS
             )
             if resp.status_code != 200:
                 raise ValueError(f"千问视觉API异常 code:{resp.status_code} {resp.message}")
-            parts = resp.output.choices[0].message.content
-            text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
-            return _parse_json_array(text)
+            return _parse_json_array(_resp_text(resp))
         except Exception as e:
             last_err = e
     raise last_err
@@ -1120,7 +1131,7 @@ def _can_render_debug():
 
 def fast_ai_extract(pdf_bytes:bytes, personal_need:str="", debug_sink:dict=None, allow_ai:bool=True):
     """课表识别主链路：规则解析做确定性底稿，AI 负责补漏，两者取并集；周数只从规整表格确定性解析。
-    路线①表格/清单式走规则+qwen 文本；②网格/图片型走 qwen-vl 读图；③全部失败时文本兜底。
+    路线①表格/清单式走规则+qwen3.7-plus 文本；②网格/图片型走 qwen3.8-flash 读图；③全部失败时文本兜底。
     allow_ai=False 为批量提速：规则已 100% 覆盖时跳过课表 AI 调用，覆盖不全仍会自动启用。
     """
     t0 = time.time()
@@ -1885,7 +1896,7 @@ if menu == "管理员后台":
                 st.warning("⚠️ 当前账号仍在使用默认密码，建议立即到「管理员管理」修改，避免他人直接登录后台。")
         except Exception:
             pass
-        st.caption("智能体链路：PDF课表→四级结构化提取（清单式/框线表格/坐标网格/纯文本）→ qwen‑plus 与确定性规则解析双通道互补（AI补漏+闸门防幻觉）；图片型自动切 qwen‑vl‑max 读图；个性化需求由 doubao2.1‑seed‑pro 解析并逐条回溯原话证据")
+        st.caption("智能体链路：PDF课表→四级结构化提取（清单式/框线表格/坐标网格/纯文本）→ qwen3.7-plus 与确定性规则解析双通道互补（AI补漏+闸门防幻觉）；图片型自动切 qwen3.8-flash 读图；个性化需求由 doubao2.1‑seed‑pro 解析并逐条回溯原话证据")
         if is_super_admin(st.session_state.current_admin):
             tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["批量上传课表","人员库管理","自动排班","导出PDF","分享链接","管理员管理"])
         else:
@@ -1950,7 +1961,7 @@ if menu == "管理员后台":
                 allow_ai = st.toggle(
                     "启用AI参与课表识别（推荐开启）",
                     value=True, key="allow_ai_toggle",
-                    help="开启：每份课表都调用 qwen 文本模型，AI 与规则解析双通道互补，最稳。\n"
+                    help="开启：每份课表都调用 qwen3.7-plus 文本模型，AI 与规则解析双通道互补，最稳。\n"
                          "关闭：规则已100%覆盖的课表直接走规则解析、跳过AI调用，批量60份可从数十秒降到几秒；"
                          "规则覆盖不全的文件仍会自动启用AI保准确。个性化需求（doubao）不受此开关影响。")
                 st.caption("当前模式：" + ("🤖 AI全程参与（双通道）" if allow_ai else "⚡ 极速模式（规则100%覆盖时跳过课表AI调用）"))
@@ -2399,7 +2410,7 @@ if menu == "管理员后台":
             st.rerun()
 elif menu == "成员自助上传":
     st.title("成员自助提交信息 & 上传课表")
-    st.caption("识别逻辑与管理员后台上传完全一致：qwen‑plus 与确定性规则解析双通道互补（AI补漏+闸门防幻觉），图片型课表自动切 qwen‑vl‑max 读图；doubao2.1‑seed‑pro 解析个性化需求并逐条回溯原话证据。提交前请核对识别结果。")
+    st.caption("识别逻辑与管理员后台上传完全一致：qwen3.7-plus 与确定性规则解析双通道互补（AI补漏+闸门防幻觉），图片型课表自动切 qwen3.8-flash 读图；doubao2.1‑seed‑pro 解析个性化需求并逐条回溯原话证据。提交前请核对识别结果。")
     with st.form("member_form"):
         name = st.text_input("姓名")
         phone = st.text_input("联系电话")
