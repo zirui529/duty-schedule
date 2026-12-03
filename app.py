@@ -642,6 +642,61 @@ def pdf_to_images_b64(pdf_bytes, max_pages=3, zoom=2.5):
     doc.close()
     return imgs
 
+def _extract_rotated_courses(pdf_bytes):
+    """旋转课表按“旋转后的文字坐标 + 星期表头”确定性分列，避免视觉模型把周日/周六看错。"""
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        if not doc:
+            return []
+        first = doc[0]
+        header_names = {"星期日":"周日", "星期一":"周一", "星期二":"周二", "星期三":"周三",
+                        "星期四":"周四", "星期五":"周五", "星期六":"周六"}
+        header_rects = {}
+        for w in first.get_text("words"):
+            if w[4] in header_names:
+                r = fitz.Rect(w[:4]) * first.rotation_matrix
+                header_rects[header_names[w[4]]] = r
+        if len(header_rects) < 7:
+            doc.close()
+            return []
+        ordered = sorted(header_rects, key=lambda k: (header_rects[k].x0 + header_rects[k].x1) / 2)
+        centers = [(header_rects[k].x0 + header_rects[k].x1) / 2 for k in ordered]
+        bounds = [centers[0] - (centers[1] - centers[0]) / 2]
+        bounds += [(centers[i] + centers[i + 1]) / 2 for i in range(len(centers) - 1)]
+        bounds += [centers[-1] + (centers[-1] - centers[-2]) / 2]
+        body_top = max(r.y1 for r in header_rects.values()) + 5
+        found = {}
+        pat = re.compile(r"[（(](\d{1,2})(?:\s*[-–~至]\s*(\d{1,2}))?\s*节[）)]")
+        for page in doc:
+            cols = {k: [] for k in ordered}
+            for w in page.get_text("words"):
+                r = fitz.Rect(w[:4]) * page.rotation_matrix
+                x, y = (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2
+                if y < body_top or y > page.rect.height - 15:
+                    continue
+                for i, wk in enumerate(ordered):
+                    if bounds[i] <= x < bounds[i + 1]:
+                        cols[wk].append((y, x, w[4]))
+                        break
+            for wk, items in cols.items():
+                lines = []
+                for y, x, text in sorted(items):
+                    if not lines or abs(y - lines[-1][0]) > 3:
+                        lines.append([y, [text]])
+                    else:
+                        lines[-1][1].append(text)
+                for _, parts in lines:
+                    text = "".join(parts)
+                    for m in pat.finditer(text):
+                        a = int(m.group(1))
+                        b = int(m.group(2) or a)
+                        if 1 <= a <= b <= 13:
+                            found.setdefault(wk, set()).update(range(a, b + 1))
+        doc.close()
+        return [{"week": k, "sections": sorted(v), "courses": []} for k, v in found.items() if v]
+    except Exception:
+        return []
+
 def _pdf_has_rotation(pdf_bytes):
     """检测页面是否旋转。旋转课表的文字层常与表格线错位，规则提取不可靠，应直接走视觉。"""
     try:
@@ -779,17 +834,11 @@ def _call_course_ai(prompt_text:str):
             last_err = e
     raise last_err
 
-def _call_course_ai_vl(images_b64, verify_data=None):
+def _call_course_ai_vl(images_b64):
     if not images_b64:
         raise ValueError("课表PDF渲染图片失败")
     content = [{"image": f"data:image/png;base64,{img}"} for img in images_b64]
-    vl_prompt = EXTRACT_USER_PROMPT_VL + "\n系统要求：星期只能周一~周日；节次1‑13整数；输出字段week/sections/courses；只输出纯净JSON数组。"
-    if verify_data:
-        vl_prompt += ("\n下面是文本规则给出的待核对候选，不是正确答案，必须逐项对照图片核实："
-                      + json.dumps(verify_data, ensure_ascii=False)
-                      + "\n候选中有但图中没有的，必须删除；图中真实有课但候选漏掉的，必须补充。"
-                        "尤其要检查周五晚上、周日下午、周日晚上等容易跨页或靠近表格边缘的格子。")
-    content.append({"text": vl_prompt})
+    content.append({"text": EXTRACT_USER_PROMPT_VL + "\n系统要求：星期只能周一~周日；节次1‑13整数；输出字段week/sections/courses；只输出纯净JSON数组。"})
     last_err = None
     for _ in range(MAX_RETRY + 1):
         try:
@@ -1152,20 +1201,14 @@ def fast_ai_extract(pdf_bytes:bytes, personal_need:str="", debug_sink:dict=None,
     """
     t0 = time.time()
     rotated_pdf = _pdf_has_rotation(pdf_bytes)
-    rotated_rule_candidates = []
     if rotated_pdf:
-        # 旋转 PDF 的规则结果会错列，不能作为最终答案；只把疑似时段交给视觉模型逐项核对。
         table_text, method = "", "rotated"
-        try:
-            _candidate_text, _candidate_method = get_pdf_table_text(pdf_bytes)
-            if _candidate_method in ("table", "list"):
-                rotated_rule_candidates, _, _, _ = parse_table_courses(_candidate_text, _candidate_method)
-        except Exception:
-            rotated_rule_candidates = []
+        rotated_course_data = _extract_rotated_courses(pdf_bytes)
     else:
         table_text, method = get_pdf_table_text(pdf_bytes)
-    ai_course_data = []
-    route = ""
+        rotated_course_data = []
+    ai_course_data = _clean_course_data(rotated_course_data) if rotated_course_data else []
+    route = "旋转PDF坐标解析（按星期表头与文字坐标确定性分列）" if ai_course_data else ""
     ai_used = True
     dbg = debug_sink if isinstance(debug_sink, dict) else {}
     dbg["course_weeks"] = {}
@@ -1222,9 +1265,7 @@ def fast_ai_extract(pdf_bytes:bytes, personal_need:str="", debug_sink:dict=None,
     if not ai_course_data:
         try:
             imgs = pdf_to_images_b64(pdf_bytes)
-            ai_course_data = _clean_course_data(
-                _call_course_ai_vl(imgs, rotated_rule_candidates if rotated_pdf else None)
-            )
+            ai_course_data = _clean_course_data(_call_course_ai_vl(imgs))
             route = (f"视觉路线（旋转PDF，规则易错位）：{COURSE_VL_MODEL} 直接读图"
                      if rotated_pdf else f"视觉路线：{COURSE_VL_MODEL} 直接读图")
         except Exception as e_vl:
