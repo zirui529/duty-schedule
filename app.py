@@ -2001,21 +2001,24 @@ if menu == "管理员后台":
                 col_a, col_b, col_c = st.columns(3)
                 with col_a:
                     if st.button("🤖 第二步：AI综合识别（课表+个性化需求）"):
+                        st.caption("每次点击都会按当前PDF和当前需求重新识别，并覆盖旧的识别结果。")
                         current_rows = edited_temp.to_dict("records")
                         need_ai_idx = []
                         need_pdf_bin = []
                         need_ai_personal = []
                         pdf_by_name = st.session_state.get("temp_pdf_by_name", {})
                         no_pdf_names = []
+                        # 每次点击都按当前 PDF 与当前需求重新识别，覆盖上一次的旧结果。
+                        # 否则已有 class_conflict 的行会被跳过，修正后再次识别也不会生效。
                         for i, row in enumerate(current_rows):
-                            if not safe_str(row.get("class_conflict")):
-                                nm = safe_str(row.get("name"))
-                                b = pdf_by_name.get(nm, b"")
-                                if not b:
-                                    no_pdf_names.append(nm or f"第{i+1}行")
+                            nm = safe_str(row.get("name"))
+                            b = pdf_by_name.get(nm, b"")
+                            if b:
                                 need_ai_idx.append(i)
                                 need_pdf_bin.append(b)
                                 need_ai_personal.append(safe_str(row.get("personal_need")))
+                            elif not safe_str(row.get("class_conflict")):
+                                no_pdf_names.append(nm or f"第{i+1}行")
                         if no_pdf_names:
                             st.warning("以下人员没有对应的课表PDF（可能是手动新增的行），这些行无法识别课表，请单独上传：" + "、".join(no_pdf_names))
                         if need_pdf_bin:
